@@ -1,0 +1,547 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.rand
+import std.strings
+import std.testing
+
+// ---------------------------------------------------------------------------
+// Layer 3: Concurrent --race test FIRST (C19)
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestConcurrentCheckForAllRace(t: ^testing.Test) {
+	let workerCount: I64 = 4
+	let results = Channel[Bool].New(workerCount)
+	var w: I64 = 0
+	for w < workerCount {
+		let seed = 1000u64 + w as U64 * 97u64
+		_ = spawn {
+			var ok = true
+			var round: I64 = 0
+			for round < 50 {
+				let cfg = PropConfig{ iterations: 80; maxShrinkSteps: 100; seed: seed + round as U64 }
+				let out = CheckForAll[I64](cfg, (var rng) => GenIntRange(var rng, 0, 500), ShrinkI64, (x) => x <= 10)
+				match out {
+					.Failed(f) => {
+						if f.shrunk != 11 {
+							ok = false
+						}
+					}
+					.Passed(_) => {
+						ok = false
+					}
+				}
+				round += 1
+			}
+			_ = results <- ok
+		}
+		w += 1
+	}
+
+	var allOk = true
+	var r: I64 = 0
+	for r < workerCount {
+		match <-results {
+			.Some(ok) => {
+				if !ok {
+					allOk = false
+				}
+			}
+			.None => {
+				allOk = false
+			}
+		}
+		r += 1
+	}
+	t.Assert(allOk, "all 4 concurrent workers must shrink counterexample to 11 with zero race")
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1: Exact-name contract, shrinking minimality, and deterministic replay
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestPropConfigDefaults(t: ^testing.Test) {
+	let cfg = PropConfig.Default()
+	t.Equal(cfg.iterations, 200)
+	t.Equal(cfg.maxShrinkSteps, 200)
+	t.Equal(cfg.seed, 42u64)
+
+	let custom = cfg.WithSeed(7u64).WithIterations(50).WithMaxShrinkSteps(25)
+	t.Equal(custom.seed, 7u64)
+	t.Equal(custom.iterations, 50)
+	t.Equal(custom.maxShrinkSteps, 25)
+}
+
+@Test
+fun TestCheckForAllShrinksIntToExactBoundary(t: ^testing.Test) {
+	// Test across 20 different seeds that x > 10 ALWAYS shrinks 100% to 11.
+	var s: U64 = 1u64
+	for s <= 20u64 {
+		let cfg = PropConfig{ iterations: 200; maxShrinkSteps: 200; seed: s * 31u64 }
+		let outcome = CheckForAll[I64](cfg, (var rng) => GenIntRange(var rng, 0, 1000000), ShrinkI64, (x) => x <= 10)
+		match outcome {
+			.Failed(f) => {
+				t.Equal(f.seed, s * 31u64)
+				t.Equal(f.shrunk, 11)
+				t.Assert(f.original > 10)
+				t.Assert(f.shrinkSteps > 0 || f.original == 11)
+			}
+			.Passed(_) => {
+				t.Fail("expected failure for x <= 10 on range 0..1000000")
+			}
+		}
+		s += 1u64
+	}
+}
+
+@Test
+fun TestCheckForAllShrinksNegativeIntToBoundary(t: ^testing.Test) {
+	let cfg = PropConfig{ iterations: 200; maxShrinkSteps: 200; seed: 99u64 }
+	let outcome = CheckForAll[I64](cfg, (var rng) => GenIntRange(var rng, -100000, 0), ShrinkI64, (x) => x >= -10)
+	match outcome {
+		.Failed(f) => {
+			t.Equal(f.shrunk, -11)
+			t.Assert(f.original < -10)
+		}
+		.Passed(_) => {
+			t.Fail("expected failure for x >= -10")
+		}
+	}
+}
+
+@Test
+fun TestCheckForAllBitIdenticalReplay(t: ^testing.Test) {
+	let cfg = PropConfig{ iterations: 200; maxShrinkSteps: 200; seed: 20261223u64 }
+	let run1 = CheckForAll[I64](cfg, (var rng) => GenIntRange(var rng, -1000000, 1000000), ShrinkI64, (x) => x < 100000)
+	let run2 = CheckForAll[I64](cfg, (var rng) => GenIntRange(var rng, -1000000, 1000000), ShrinkI64, (x) => x < 100000)
+	match run1 {
+		.Failed(f1) => {
+			match run2 {
+				.Failed(f2) => {
+					t.Equal(f1.seed, f2.seed)
+					t.Equal(f1.iteration, f2.iteration)
+					t.Equal(f1.original, f2.original)
+					t.Equal(f1.shrunk, f2.shrunk)
+					t.Equal(f1.shrinkSteps, f2.shrinkSteps)
+					t.Equal(f1.shrunk, 100000)
+				}
+				.Passed(_) => t.Fail("replay passed unexpectedly")
+			}
+		}
+		.Passed(_) => t.Fail("first run passed unexpectedly")
+	}
+
+	// Verify SplitMix64 bit-identical replay as well.
+	var sm1 = SplitMix64.FromSeed(42u64)
+	var sm2 = SplitMix64.FromSeed(42u64)
+	var i: I64 = 0
+	for i < 128 {
+		t.Equal(sm1.NextU64(), sm2.NextU64())
+		i += 1
+	}
+}
+
+@Test
+fun TestCheckForAllPassesValidProperty(t: ^testing.Test) {
+	let cfg = PropConfig{ iterations: 200; maxShrinkSteps: 200; seed: 42u64 }
+	let out = CheckForAll[I64](cfg, (var rng) => GenIntRange(var rng, -500, 500), ShrinkI64, (x) => x + 0 == x && x * 2 / 2 == x)
+	t.Assert(IsPassed(out))
+	match out {
+		.Passed(n) => t.Equal(n, 200)
+		.Failed(f) => t.Fail(FormatFailureHeader(f))
+	}
+	t.Equal(FormatOutcome(out), "passed 200 iterations")
+}
+
+@Test
+fun TestSplitMix64KnownVectorAndRanges(t: ^testing.Test) {
+	// Reference SplitMix64(seed=0) first output:
+	// state = 0x9E3779B97F4A7C15 -> 0xE220A8397B1DCDAF
+	var sm = SplitMix64.FromSeed(0u64)
+	t.Equal(sm.NextU64(), 0xE220A8397B1DCDAFu64)
+	t.Equal(sm.State(), 0x9E3779B97F4A7C15u64)
+
+	var sm2 = SplitMix64.FromSeed(12345u64)
+	var sawMin = false
+	var sawMax = false
+	var i: I64 = 0
+	for i < 2000 {
+		let v = sm2.NextRangeInclusive(-3, 3)
+		t.Assert(v >= -3 && v <= 3)
+		if v == -3 {
+			sawMin = true
+		}
+		if v == 3 {
+			sawMax = true
+		}
+		let f = sm2.NextF64()
+		t.Assert(f >= 0.0 && f < 1.0)
+		i += 1
+	}
+	t.Assert(sawMin && sawMax)
+	t.Equal(sm2.NextRangeInclusive(5, 5), 5)
+	t.Equal(sm2.NextRangeInclusive(10, 2), 10)
+	t.Equal(sm2.NextRange(5, 5), 5)
+}
+
+@Test
+fun TestShrinkI64PropertiesAndBounds(t: ^testing.Test) {
+	t.Equal(ShrinkI64(0).Len(), 0)
+	let s1 = ShrinkI64(1)
+	t.Equal(s1.Len(), 1)
+	t.Equal(s1[0], 0)
+
+	let sNeg = ShrinkI64(-1)
+	t.Equal(sNeg.Len(), 2)
+	t.Equal(sNeg[0], 0)
+	t.Equal(sNeg[1], 1)
+
+	let s100 = ShrinkI64(100)
+	t.Assert(s100.Len() > 0)
+	t.Equal(s100[0], 0)
+	t.Equal(s100[s100.Len() - 1], 99)
+
+	// Overflow-free on I64_MIN and I64_MAX.
+	let i64Min: I64 = -9223372036854775807 - 1
+	let sMin = ShrinkI64(i64Min)
+	t.Assert(sMin.Len() > 0)
+	t.Equal(sMin[0], 0)
+	t.Equal(sMin[sMin.Len() - 1], i64Min + 1)
+
+	let i64Max: I64 = 9223372036854775807
+	let sMax = ShrinkI64(i64Max)
+	t.Assert(sMax.Len() > 0)
+	t.Equal(sMax[0], 0)
+	t.Equal(sMax[sMax.Len() - 1], i64Max - 1)
+
+	// No duplicates in ShrinkI64(1000).
+	let s1000 = ShrinkI64(1000)
+	var i: I64 = 0
+	for i < s1000.Len() {
+		var j = i + 1
+		for j < s1000.Len() {
+			t.NotEqual(s1000[i], s1000[j])
+			j += 1
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestShrinkStringMinimalAndUtf8Safe(t: ^testing.Test) {
+	t.Equal(ShrinkString("").Len(), 0)
+
+	// Shrink a string containing "ab" down to minimal "ab".
+	let cfg = PropConfig{ iterations: 1; maxShrinkSteps: 200; seed: 7u64 }
+	let out = CheckForAll[String](cfg, (var _) => "zzzabzzzz", ShrinkString, (s) => !s.Contains("ab"))
+	match out {
+		.Failed(f) => {
+			t.Equal(f.shrunk, "ab")
+		}
+		.Passed(_) => t.Fail("expected failure containing ab")
+	}
+
+	// Shrink UTF-8 multibyte string without breaking codepoints.
+	let utf8Str = "你好世界测试"
+	let cands = ShrinkString(utf8Str)
+	t.Assert(cands.Len() > 0)
+	t.Equal(cands[0], "")
+	var i: I64 = 0
+	for i < cands.Len() {
+		t.Assert(cands[i].IsValidUtf8(), "every shrunk UTF-8 candidate must remain valid UTF-8")
+		i += 1
+	}
+
+	// Shrink UTF-8 length property down to a single 3-byte codepoint (> 2 bytes).
+	let utf8Out = CheckForAll[String](cfg, (var _) => "你好世界", ShrinkString, (s) => s.Len() <= 2)
+	match utf8Out {
+		.Failed(f) => {
+			t.Assert(f.shrunk.IsValidUtf8())
+			t.Equal(f.shrunk.Len(), 3)
+		}
+		.Passed(_) => t.Fail("expected UTF-8 length failure")
+	}
+
+	// Single ASCII char shrinks toward 'a'.
+	let single = ShrinkString("z")
+	t.Equal(single.Len(), 2)
+	t.Equal(single[0], "")
+	t.Equal(single[1], "a")
+
+	// Long string (> MAX_CHUNKS_PER_LEVEL) containing "needle" shrinks via chunk stride down to "needle".
+	let prefix = List[U8].WithCapacity(50)
+	var p: I64 = 0
+	for p < 50 {
+		prefix.Push(b'x')
+		p += 1
+	}
+	let pad = String.FromBytes(prefix.AsSlice())
+	let longInput = pad + "needle" + pad
+	let longOut = CheckForAll[String](cfg, (var _) => longInput, ShrinkString, (s) => !s.Contains("needle"))
+	match longOut {
+		.Failed(f) => t.Equal(f.shrunk, "needle")
+		.Passed(_) => t.Fail("expected long string failure containing needle")
+	}
+}
+
+@Test
+fun TestComposableGenerators(t: ^testing.Test) {
+	var rng = rand.Rng.FromSeed(123u64)
+	let intGen = Gen.IntRange(10, 20)
+	let boolGen = Gen.Bool()
+	let strGen = Gen.AsciiString(4, 12)
+	let bytesGen = Gen.Bytes(2, 8)
+	let listGen = Gen.ListOf[I64](3, 7, Gen.IntRange(0, 99))
+	let choiceItems = List[String].New()
+	choiceItems.Push("alpha")
+	choiceItems.Push("beta")
+	choiceItems.Push("gamma")
+	let oneOfGen = Gen.OneOf[String](choiceItems)
+
+	var sawTrue = false
+	var sawFalse = false
+	var i: I64 = 0
+	for i < 100 {
+		let n = intGen(var rng)
+		t.Assert(n >= 10 && n <= 20)
+		let b = boolGen(var rng)
+		if b {
+			sawTrue = true
+		} else {
+			sawFalse = true
+		}
+		let s = strGen(var rng)
+		t.Assert(s.Len() >= 4 && s.Len() <= 12)
+		t.Assert(s.IsValidUtf8())
+		let bs = bytesGen(var rng)
+		t.Assert(bs.Len() >= 2 && bs.Len() <= 8)
+		let xs = listGen(var rng)
+		t.Assert(xs.Len() >= 3 && xs.Len() <= 7)
+		let pick = oneOfGen(var rng)
+		t.Assert(pick == "alpha" || pick == "beta" || pick == "gamma")
+		i += 1
+	}
+	t.Assert(sawTrue && sawFalse)
+
+	// GenBytesInto reuses caller buffer cleanly.
+	let reuse = List[U8].WithCapacity(16)
+	GenBytesInto(var rng, reuse, 5, 5)
+	t.Equal(reuse.Len(), 5)
+	GenBytesInto(var rng, reuse, 0, 0)
+	t.Equal(reuse.Len(), 0)
+}
+
+@Test
+fun TestShrinkBytesAndList(t: ^testing.Test) {
+	let data = List[U8].New()
+	data.Push(1u8)
+	data.Push(9u8)
+	data.Push(42u8)
+	data.Push(7u8)
+	let cfg = PropConfig{ iterations: 1; maxShrinkSteps: 200; seed: 5u64 }
+	let out = CheckForAll[List[U8]](cfg, (var _) => data, ShrinkBytes, (bs) => {
+		var has42 = false
+		var i: I64 = 0
+		for i < bs.Len() {
+			if bs[i] == 42u8 {
+				has42 = true
+			}
+			i += 1
+		}
+		!has42
+	})
+	match out {
+		.Failed(f) => {
+			t.Equal(f.shrunk.Len(), 1)
+			t.Equal(f.shrunk[0], 42u8)
+		}
+		.Passed(_) => t.Fail("expected failure for byte 42")
+	}
+
+	let nums = List[I64].New()
+	nums.Push(5)
+	nums.Push(50)
+	nums.Push(3)
+	let listOut = CheckForAll[List[I64]](cfg, (var _) => nums, (xs) => ShrinkList(xs, ShrinkI64), (xs) => {
+		var sum: I64 = 0
+		var i: I64 = 0
+		for i < xs.Len() {
+			sum += xs[i]
+			i += 1
+		}
+		sum <= 10
+	})
+	match listOut {
+		.Failed(f) => {
+			t.Equal(f.shrunk.Len(), 1)
+			t.Equal(f.shrunk[0], 11)
+		}
+		.Passed(_) => t.Fail("expected sum > 10 failure")
+	}
+}
+
+@Test
+fun TestCheckForAllWithSplitMix(t: ^testing.Test) {
+	let cfg = PropConfig{ iterations: 200; maxShrinkSteps: 200; seed: 777u64 }
+	let out = CheckForAllWithSplitMix[I64](cfg, (var sm) => sm.NextRangeInclusive(0, 10000), ShrinkI64, (x) => x <= 25)
+	match out {
+		.Failed(f) => {
+			t.Equal(f.shrunk, 26)
+			t.Equal(f.seed, 777u64)
+		}
+		.Passed(_) => t.Fail("expected SplitMix64 property failure")
+	}
+}
+
+@Test
+fun TestCheckModelDetectsAndShrinksBug(t: ^testing.Test) {
+	// Buggy counter: overflows/resets to 0 when incremented past 4 (cmd = 1 is +1, cmd = 0 is reset).
+	let cfg = ModelConfig{
+		iterations: 200
+		maxSteps: 24
+		maxShrinkSteps: 100
+		seed: 42u64
+	}
+	let out = CheckModel[I64, I64, I64](cfg, (var rng) => GenIntRange(var rng, 0, 1), () => 0, () => 0, (var model, var sut, cmd) => {
+		if cmd == 0 {
+			model = 0
+			sut = 0
+		} else {
+			model += 1
+			sut += 1
+			if sut == 5 {
+				sut = 0
+			}
+		}
+		model == sut
+	})
+	match out {
+		.Failed(f) => {
+			t.Equal(f.shrunk.Len(), 5)
+			t.Equal(f.failingStep, 4)
+			var i: I64 = 0
+			for i < f.shrunk.Len() {
+				t.Equal(f.shrunk[i], 1)
+				i += 1
+			}
+		}
+		.Passed(_) => t.Fail("expected model checker to catch buggy counter")
+	}
+
+	// Correct counter must pass all iterations.
+	let goodOut = CheckModel[I64, I64, I64](cfg, (var rng) => GenIntRange(var rng, 0, 1), () => 0, () => 0, (var model, var sut, cmd) => {
+		if cmd == 0 {
+			model = 0
+			sut = 0
+		} else {
+			model += 1
+			sut += 1
+		}
+		model == sut
+	})
+	match goodOut {
+		.Passed(n) => t.Equal(n, 200)
+		.Failed(_) => t.Fail("correct counter must pass")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2: Adversarial & boundary tests
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestAdversarialBudgetsAndNonTerminatingShrink(t: ^testing.Test) {
+	// Zero/negative iterations pass with 0 immediately.
+	let zeroOut = CheckForAll[I64](PropConfig{ iterations: 0; maxShrinkSteps: 10; seed: 1u64 }, (var _) => 999, ShrinkI64, (_) => false)
+	match zeroOut {
+		.Passed(n) => t.Equal(n, 0)
+		.Failed(_) => t.Fail("0 iterations should pass immediately")
+	}
+
+	let negOut = CheckForAll[I64](PropConfig{ iterations: -5; maxShrinkSteps: -3; seed: 1u64 }, (var _) => 999, ShrinkI64, (_) => false)
+	match negOut {
+		.Passed(n) => t.Equal(n, 0)
+		.Failed(_) => t.Fail("negative iterations should clamp to 0")
+	}
+
+	// Cyclic shrinkFn that always returns the failing value MUST stop at maxShrinkSteps.
+	let cyclicOut = CheckForAll[I64](PropConfig{ iterations: 5; maxShrinkSteps: 17; seed: 1u64 }, (var _) => 42, (v) => {
+		let xs = List[I64].New()
+		xs.Push(v)
+		xs
+	}, (_) => false)
+	match cyclicOut {
+		.Failed(f) => {
+			t.Equal(f.shrinkSteps, 17)
+			t.Equal(f.original, 42)
+			t.Equal(f.shrunk, 42)
+		}
+		.Passed(_) => t.Fail("expected failure with capped shrinkSteps")
+	}
+
+	// maxShrinkSteps = 0 returns original unshrunk.
+	let noShrink = CheckForAll[I64](PropConfig{ iterations: 10; maxShrinkSteps: 0; seed: 3u64 }, (var _) => 500, ShrinkI64, (x) => x <= 10)
+	match noShrink {
+		.Failed(f) => {
+			t.Equal(f.shrinkSteps, 0)
+			t.Equal(f.original, 500)
+			t.Equal(f.shrunk, 500)
+		}
+		.Passed(_) => t.Fail("expected failure with 0 shrink steps")
+	}
+
+	// Huge generator length bounds clamp to MAX_GEN_LEN without overflowing.
+	t.Equal(ClampGenLen(-10), 0)
+	t.Equal(ClampGenLen(0), 0)
+	t.Equal(ClampGenLen(MAX_GEN_LEN), MAX_GEN_LEN)
+	t.Equal(ClampGenLen(MAX_GEN_LEN + 1), MAX_GEN_LEN)
+	t.Equal(ClampModelSteps(-1), 0)
+	t.Equal(ClampModelSteps(MAX_MODEL_STEPS), MAX_MODEL_STEPS)
+	t.Equal(ClampModelSteps(MAX_MODEL_STEPS + 1), MAX_MODEL_STEPS)
+
+	// Full I64 range including I64_MAX does not overflow.
+	var rng = rand.Rng.FromSeed(88u64)
+	let i64Min: I64 = -9223372036854775807 - 1
+	let i64Max: I64 = 9223372036854775807
+	var k: I64 = 0
+	for k < 50 {
+		let a = GenIntRange(var rng, i64Max - 5, i64Max)
+		t.Assert(a >= i64Max - 5 && a <= i64Max)
+		let b = GenIntRange(var rng, i64Min, i64Max)
+		t.Assert(b >= i64Min && b <= i64Max)
+		k += 1
+	}
+
+	// Inverted minLen > maxLen and empty strings handled safely.
+	let sInv = GenAsciiString(var rng, 5, 2)
+	t.Equal(sInv.Len(), 5)
+	let sZero = GenAsciiString(var rng, 0, 0)
+	t.Equal(sZero, "")
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3: High-iteration stress test (bounded well under 20s / 60s)
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestHighIterationShrinkStress(t: ^testing.Test) {
+	// 1,000 failing property runs across distinct seeds, asserting exact minimal boundary each time.
+	var seed: U64 = 1u64
+	var totalShrinkSteps: I64 = 0
+	for seed <= 1000u64 {
+		let cfg = PropConfig{ iterations: 50; maxShrinkSteps: 200; seed: seed * 104729u64 }
+		let out = CheckForAll[I64](cfg, (var rng) => GenIntRange(var rng, 0, 10000000), ShrinkI64, (x) => x <= 100)
+		match out {
+			.Failed(f) => {
+				t.Equal(f.shrunk, 101)
+				totalShrinkSteps += f.shrinkSteps
+			}
+			.Passed(_) => {
+				t.Fail("expected failure for x <= 100")
+			}
+		}
+		seed += 1u64
+	}
+	t.Assert(totalShrinkSteps > 1000)
+}

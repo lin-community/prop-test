@@ -1,0 +1,115 @@
+//! Deterministic zero-GC SplitMix64 pseudo-random number generator.
+
+@file:NoGC
+
+/// Advances a 64-bit SplitMix64 state in place and returns the next uniform `U64`.
+pub fun SplitMix64Next(var state: U64) -> U64 {
+	state = state + 0x9E3779B97F4A7C15u64
+	var z = state
+	z = (z ^ z >> 30u64) * 0xBF58476D1CE4E5B9u64
+	z = (z ^ z >> 27u64) * 0x94D049BB133111EBu64
+	z ^ z >> 31u64
+}
+
+@Inline
+fun MulWide64(a: U64, b: U64) -> struct(U64, U64) {
+	let aLo = a & 0xFFFFFFFFu64
+	let aHi = a >> 32u64
+	let bLo = b & 0xFFFFFFFFu64
+	let bHi = b >> 32u64
+	let p00 = aLo * bLo
+	let p01 = aLo * bHi
+	let p10 = aHi * bLo
+	let p11 = aHi * bHi
+	let mid = (p00 >> 32u64) + (p01 & 0xFFFFFFFFu64) + (p10 & 0xFFFFFFFFu64)
+	let lo = p00 & 0xFFFFFFFFu64 | mid << 32u64
+	let hi = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64)
+	.(hi, lo)
+}
+
+/// Deterministic SplitMix64 PRNG suitable for reproducible property tests and seed derivation.
+pub struct SplitMix64 {
+	state: U64
+}
+
+def SplitMix64 {
+	/// Creates a `SplitMix64` generator initialized from `seed`.
+	pub fun FromSeed(seed: U64) -> SplitMix64 {
+		SplitMix64{ state: seed }
+	}
+
+	/// Returns the internal state value (for exact snapshot/replay diagnostics).
+	pub fun State(self) -> U64 {
+		self.state
+	}
+
+	/// Returns the next uniform 64-bit unsigned integer.
+	pub fun NextU64(var self) -> U64 {
+		var s = self.state
+		let out = SplitMix64Next(var s)
+		self.state = s
+		out
+	}
+
+	/// Returns the next uniform 64-bit signed integer.
+	pub fun NextI64(var self) -> I64 {
+		self.NextU64() as I64
+	}
+
+	/// Returns an unbiased integer in `[min, max]` inclusive using Lemire's rejection method.
+	///
+	/// If `max <= min`, returns `min`. Handles the full `I64` range including `I64_MIN..I64_MAX` without overflow.
+	pub fun NextRangeInclusive(var self, min: I64, max: I64) -> I64 {
+		if max <= min { return min }
+		let diff = max as U64 - min as U64
+		if diff == 0xFFFFFFFFFFFFFFFFu64 { return self.NextI64() }
+		let span = diff + 1u64
+		var x = self.NextU64()
+		var prod = MulWide64(x, span)
+		var l = prod.1
+		if l < span {
+			let t = (0u64 - span) % span
+			for l < t {
+				x = self.NextU64()
+				prod = MulWide64(x, span)
+				l = prod.1
+			}
+		}
+		(min as U64 + prod.0) as I64
+	}
+
+	/// Returns a uniform integer in `[min, max)` half-open. Returns `min` if `max <= min`.
+	pub fun NextRange(var self, min: I64, max: I64) -> I64 {
+		if max <= min { return min }
+		let span = max as U64 - min as U64
+		if span == 1u64 { return min }
+		var x = self.NextU64()
+		var prod = MulWide64(x, span)
+		var l = prod.1
+		if l < span {
+			let t = (0u64 - span) % span
+			for l < t {
+				x = self.NextU64()
+				prod = MulWide64(x, span)
+				l = prod.1
+			}
+		}
+		(min as U64 + prod.0) as I64
+	}
+
+	/// Returns a uniform boolean.
+	pub fun NextBool(var self) -> Bool {
+		self.NextU64() & 1u64 != 0u64
+	}
+
+	/// Returns a uniform floating-point number in `[0.0, 1.0)`.
+	pub fun NextF64(var self) -> F64 {
+		let mantissa = (self.NextU64() >> 11u64) as F64
+		mantissa * (1.0 / 9007199254740992.0)
+	}
+
+	/// Derives an independent child seed deterministically from the current state.
+	pub fun ForkSeed(var self) -> U64 {
+		self.NextU64()
+	}
+}

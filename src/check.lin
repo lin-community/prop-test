@@ -1,0 +1,88 @@
+//! Property-based check runner with deterministic seeding and greedy shrinking.
+
+import std.rand
+
+/// Runs a property test for `cfg.iterations` deterministically seeded samples.
+///
+/// On the first sample where `pred(value)` returns `false`, greedily applies `shrinkFn`
+/// up to `cfg.maxShrinkSteps` steps to produce a minimal counterexample.
+pub fun CheckForAll[T](cfg: PropConfig, genFn: (var rand.Rng) -> T, shrinkFn: (T) -> List[T], pred: (T) -> Bool) -> PropOutcome[T] {
+	let iters = if cfg.iterations < 0 { 0 } else { cfg.iterations }
+	let maxShrink = if cfg.maxShrinkSteps < 0 { 0 } else { cfg.maxShrinkSteps }
+	var rng = rand.Rng.FromSeed(cfg.seed)
+
+	var i: I64 = 0
+	for i < iters {
+		let sample = genFn(var rng)
+		if !pred(sample) {
+			var current = sample
+			var steps: I64 = 0
+			for steps < maxShrink {
+				let candidates = shrinkFn(current)
+				var found = false
+				var cIdx: I64 = 0
+				for cIdx < candidates.Len() {
+					let cand = candidates[cIdx]
+					if !pred(cand) {
+						current = cand
+						steps += 1
+						found = true
+						break
+					}
+					cIdx += 1
+				}
+				if !found { break }
+			}
+			return .Failed(PropFailure[T]{
+				seed: cfg.seed
+				iteration: i
+				original: sample
+				shrunk: current
+				shrinkSteps: steps
+			})
+		}
+		i += 1
+	}
+	.Passed(iters)
+}
+
+/// Runs a property test driven directly by `SplitMix64` for callers who prefer SplitMix64 generators.
+pub fun CheckForAllWithSplitMix[T](cfg: PropConfig, genFn: (var SplitMix64) -> T, shrinkFn: (T) -> List[T], pred: (T) -> Bool) -> PropOutcome[T] {
+	let iters = if cfg.iterations < 0 { 0 } else { cfg.iterations }
+	let maxShrink = if cfg.maxShrinkSteps < 0 { 0 } else { cfg.maxShrinkSteps }
+	var rng = SplitMix64.FromSeed(cfg.seed)
+
+	var i: I64 = 0
+	for i < iters {
+		let sample = genFn(var rng)
+		if !pred(sample) {
+			var current = sample
+			var steps: I64 = 0
+			for steps < maxShrink {
+				let candidates = shrinkFn(current)
+				var found = false
+				var cIdx: I64 = 0
+				for cIdx < candidates.Len() {
+					let cand = candidates[cIdx]
+					if !pred(cand) {
+						current = cand
+						steps += 1
+						found = true
+						break
+					}
+					cIdx += 1
+				}
+				if !found { break }
+			}
+			return .Failed(PropFailure[T]{
+				seed: cfg.seed
+				iteration: i
+				original: sample
+				shrunk: current
+				shrinkSteps: steps
+			})
+		}
+		i += 1
+	}
+	.Passed(iters)
+}

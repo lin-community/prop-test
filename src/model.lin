@@ -1,0 +1,113 @@
+//! Bounded stateful model checking helper with deterministic replay and command-sequence shrinking.
+
+import std.rand
+
+/// Hard upper bound for command sequence length per model test iteration (P3).
+pub const MAX_MODEL_STEPS: I64 = 4096
+
+/// Configuration for bounded state-machine model checking.
+pub struct ModelConfig {
+	pub iterations: I64 = 100
+	pub maxSteps: I64 = 32
+	pub maxShrinkSteps: I64 = 100
+	pub seed: U64 = 42u64
+}
+
+/// Detailed failure report from `CheckModel`.
+pub struct ModelFailure[C] {
+	pub seed: U64
+	pub iteration: I64
+	pub original: List[C]
+	pub shrunk: List[C]
+	pub shrinkSteps: I64
+	pub failingStep: I64
+}
+
+/// Outcome returned by `CheckModel`.
+pub enum ModelOutcome[C] {
+	Passed(I64)
+	Failed(ModelFailure[C])
+}
+
+/// Clamps `maxSteps` into `[0, MAX_MODEL_STEPS]`.
+pub fun ClampModelSteps(n: I64) -> I64 {
+	if n <= 0 { return 0 }
+	if n > MAX_MODEL_STEPS { return MAX_MODEL_STEPS }
+	n
+}
+
+/// Runs a generated command sequence from fresh initial states and returns the 0-based failing step, or `-1` if all steps match.
+fun RunSequence[C, M, S](cmds: List[C], initModel: () -> M, initSut: () -> S, stepFn: (var M, var S, C) -> Bool) -> I64 {
+	var model = initModel()
+	var sut = initSut()
+	var i: I64 = 0
+	for i < cmds.Len() {
+		if !stepFn(var model, var sut, cmds[i]) { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Executes bounded state-machine model checks across `cfg.iterations` command sequences.
+///
+/// For each iteration, generates up to `cfg.maxSteps` commands from `std.rand.Rng` seeded with `cfg.seed`,
+/// creates fresh model and system-under-test states, and verifies `stepFn(var model, var sut, cmd)` returns `true`
+/// after every command. On failure, shrinks the command sequence (dropping commands by binary chunk removal)
+/// to find a minimal reproducible sequence.
+pub fun CheckModel[C, M, S](cfg: ModelConfig, genCmd: (var rand.Rng) -> C, initModel: () -> M, initSut: () -> S, stepFn: (var M, var S, C) -> Bool) -> ModelOutcome[C] {
+	let iters = if cfg.iterations < 0 { 0 } else { cfg.iterations }
+	let maxSteps = ClampModelSteps(cfg.maxSteps)
+	let maxShrink = if cfg.maxShrinkSteps < 0 { 0 } else { cfg.maxShrinkSteps }
+	var rng = rand.Rng.FromSeed(cfg.seed)
+
+	var iter: I64 = 0
+	for iter < iters {
+		let seqLen = GenIntRange(var rng, 0, maxSteps)
+		let cmds = List[C].WithCapacity(seqLen)
+		var k: I64 = 0
+		for k < seqLen {
+			cmds.Push(genCmd(var rng))
+			k += 1
+		}
+		let failAt = RunSequence(cmds, initModel, initSut, stepFn)
+		if failAt >= 0 {
+			// Slice off trailing commands after the failing step as immediate shrink baseline.
+			var current = List[C].WithCapacity(failAt + 1)
+			var p: I64 = 0
+			for p <= failAt {
+				current.Push(cmds[p])
+				p += 1
+			}
+			var lastFail = failAt
+			var shrinkSteps: I64 = 0
+			for shrinkSteps < maxShrink {
+				let cands = ShrinkList(current, { (_) => List[C].New() })
+				var improved = false
+				var cIdx: I64 = 0
+				for cIdx < cands.Len() {
+					let cand = cands[cIdx]
+					let cf = RunSequence(cand, initModel, initSut, stepFn)
+					if cf >= 0 && cand.Len() < current.Len() {
+						current = cand
+						lastFail = cf
+						shrinkSteps += 1
+						improved = true
+						break
+					}
+					cIdx += 1
+				}
+				if !improved { break }
+			}
+			return .Failed(ModelFailure[C]{
+				seed: cfg.seed
+				iteration: iter
+				original: cmds
+				shrunk: current
+				shrinkSteps: shrinkSteps
+				failingStep: lastFail
+			})
+		}
+		iter += 1
+	}
+	.Passed(iters)
+}

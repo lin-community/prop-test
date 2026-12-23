@@ -1,0 +1,149 @@
+//! Composable deterministic generators over `std.rand.Rng`.
+
+import std.rand
+
+/// Printable ASCII alphabet (0x20..=0x7E) stored in `.rodata` (C3).
+const PRINTABLE_ASCII: Slice[U8] = b" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+/// Hard upper bound for generated sequence lengths when callers pass huge bounds (P3).
+pub const MAX_GEN_LEN: I64 = 1048576
+
+/// Clamps a requested length into `[0, MAX_GEN_LEN]` to guard against accidental OOM bombs (P3).
+pub fun ClampGenLen(n: I64) -> I64 {
+	if n <= 0 { return 0 }
+	if n > MAX_GEN_LEN { return MAX_GEN_LEN }
+	n
+}
+
+/// Generates an integer in `[min, max]` inclusive without signed overflow.
+///
+/// If `max <= min`, returns `min`.
+pub fun GenIntRange(var rng: rand.Rng, min: I64, max: I64) -> I64 {
+	if max <= min { return min }
+	let diff = max as U64 - min as U64
+	if diff == 0xFFFFFFFFFFFFFFFFu64 { return rng.NextI64() }
+	if max < 9223372036854775807 { return rng.NextRange(min, max + 1) }
+	// max == I64_MAX: avoid max + 1 overflow by shifting through U64.
+	let span = diff + 1u64
+	let r = rng.NextU64() % span
+	(min as U64 + r) as I64
+}
+
+/// Generates a uniform boolean value.
+pub fun GenBool(var rng: rand.Rng) -> Bool {
+	rng.NextBool()
+}
+
+/// Generates a printable ASCII string with length in `[minLen, maxLen]` inclusive.
+pub fun GenAsciiString(var rng: rand.Rng, minLen: I64, maxLen: I64) -> String {
+	let lo = ClampGenLen(minLen)
+	let hiRaw = ClampGenLen(maxLen)
+	let hi = if hiRaw < lo { lo } else { hiRaw }
+	let n = GenIntRange(var rng, lo, hi)
+	if n == 0 { return "" }
+	let buf = List[U8].WithCapacity(n)
+	let alphaLen = PRINTABLE_ASCII.Len()
+	var i: I64 = 0
+	for i < n {
+		let idx = rng.NextRange(0, alphaLen)
+		buf.Push(PRINTABLE_ASCII[idx])
+		i += 1
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+/// Generates a byte list with length in `[minLen, maxLen]` inclusive.
+pub fun GenBytes(var rng: rand.Rng, minLen: I64, maxLen: I64) -> List[U8] {
+	let lo = ClampGenLen(minLen)
+	let hiRaw = ClampGenLen(maxLen)
+	let hi = if hiRaw < lo { lo } else { hiRaw }
+	let n = GenIntRange(var rng, lo, hi)
+	let buf = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		buf.Push((rng.NextU64() & 0xFFu64) as U8)
+		i += 1
+	}
+	buf
+}
+
+/// Fills an existing byte buffer (after clearing it) with `n` pseudo-random bytes for zero-alloc reuse (P5).
+pub fun GenBytesInto(var rng: rand.Rng, dst: List[U8], minLen: I64, maxLen: I64) {
+	dst.Clear()
+	let lo = ClampGenLen(minLen)
+	let hiRaw = ClampGenLen(maxLen)
+	let hi = if hiRaw < lo { lo } else { hiRaw }
+	let n = GenIntRange(var rng, lo, hi)
+	dst.Reserve(n)
+	var i: I64 = 0
+	for i < n {
+		dst.Push((rng.NextU64() & 0xFFu64) as U8)
+		i += 1
+	}
+}
+
+/// Generates a list of length in `[minLen, maxLen]` using element generator `elemFn`.
+pub fun GenListOf[T](var rng: rand.Rng, minLen: I64, maxLen: I64, elemFn: (var rand.Rng) -> T) -> List[T] {
+	let lo = ClampGenLen(minLen)
+	let hiRaw = ClampGenLen(maxLen)
+	let hi = if hiRaw < lo { lo } else { hiRaw }
+	let n = GenIntRange(var rng, lo, hi)
+	let out = List[T].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(elemFn(var rng))
+		i += 1
+	}
+	out
+}
+
+/// Selects one element uniformly from `items`. Panics if `items` is empty.
+pub fun GenOneOf[T](var rng: rand.Rng, items: Slice[T]) -> T {
+	let n = items.Len()
+	if n == 0 {
+		panic "prop-test: OneOf called with empty slice"
+	}
+	if n == 1 { return items[0] }
+	let idx = rng.NextRange(0, n)
+	items[idx]
+}
+
+/// Namespace of composable generator constructors returning `(var rand.Rng) -> T`.
+pub struct Gen {
+	_tag: U8 = 0u8
+}
+
+def Gen {
+	/// Returns a generator producing integers in `[min, max]` inclusive.
+	pub fun IntRange(min: I64, max: I64) -> (var rand.Rng) -> I64 {
+		(var rng) => GenIntRange(var rng, min, max)
+	}
+
+	/// Returns a generator producing uniform booleans.
+	pub fun Bool() -> (var rand.Rng) -> Bool {
+		(var rng) => GenBool(var rng)
+	}
+
+	/// Returns a generator producing printable ASCII strings with length in `[minLen, maxLen]`.
+	pub fun AsciiString(minLen: I64, maxLen: I64) -> (var rand.Rng) -> String {
+		(var rng) => GenAsciiString(var rng, minLen, maxLen)
+	}
+
+	/// Returns a generator producing byte lists with length in `[minLen, maxLen]`.
+	pub fun Bytes(minLen: I64, maxLen: I64) -> (var rand.Rng) -> List[U8] {
+		(var rng) => GenBytes(var rng, minLen, maxLen)
+	}
+
+	/// Returns a generator producing lists of length in `[minLen, maxLen]` using `elemFn`.
+	pub fun ListOf[T](minLen: I64, maxLen: I64, elemFn: (var rand.Rng) -> T) -> (var rand.Rng) -> List[T] {
+		(var rng) => GenListOf(var rng, minLen, maxLen, elemFn)
+	}
+
+	/// Returns a generator selecting uniformly from `items`. Panics if `items` is empty.
+	pub fun OneOf[T](items: List[T]) -> (var rand.Rng) -> T {
+		if items.Len() == 0 {
+			panic "prop-test: Gen.OneOf called with empty list"
+		}
+		(var rng) => GenOneOf(var rng, items.AsSlice())
+	}
+}

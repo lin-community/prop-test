@@ -1,0 +1,89 @@
+//! Core configuration, failure report, and outcome types for property-based testing.
+
+/// Package version matching `lin.toml`.
+pub const VERSION: String = "0.1.0"
+
+/// Configuration controlling property test iterations, shrinking budget, and deterministic seed.
+pub struct PropConfig {
+	pub iterations: I64 = 200
+	pub maxShrinkSteps: I64 = 200
+	pub seed: U64 = 42u64
+}
+
+def PropConfig {
+	/// Returns the default configuration (`iterations: 200`, `maxShrinkSteps: 200`, `seed: 42`).
+	pub fun Default() -> PropConfig {
+		PropConfig{}
+	}
+
+	/// Returns a copy of `self` with the given deterministic seed.
+	pub fun WithSeed(self, seed: U64) -> PropConfig {
+		PropConfig{
+			iterations: self.iterations
+			maxShrinkSteps: self.maxShrinkSteps
+			seed: seed
+		}
+	}
+
+	/// Returns a copy of `self` with the given iteration count.
+	pub fun WithIterations(self, iterations: I64) -> PropConfig {
+		PropConfig{
+			iterations: iterations
+			maxShrinkSteps: self.maxShrinkSteps
+			seed: self.seed
+		}
+	}
+
+	/// Returns a copy of `self` with the given shrink step cap.
+	pub fun WithMaxShrinkSteps(self, maxShrinkSteps: I64) -> PropConfig {
+		PropConfig{
+			iterations: self.iterations
+			maxShrinkSteps: maxShrinkSteps
+			seed: self.seed
+		}
+	}
+}
+
+/// Detailed report produced when a property check discovers a failing input.
+pub struct PropFailure[T] {
+	pub seed: U64
+	pub iteration: I64
+	pub original: T
+	pub shrunk: T
+	pub shrinkSteps: I64
+}
+
+/// Outcome returned by `CheckForAll`.
+pub enum PropOutcome[T] {
+	Passed(I64)
+	Failed(PropFailure[T])
+}
+
+/// Formats a `PropFailure[T]` summary header (seed, iteration, and shrink steps) for reproducible logs.
+pub fun FormatFailureHeader[T](f: PropFailure[T]) -> String {
+	"property failed (seed=" + f.seed.ToString() + ", iteration=" + f.iteration.ToString() + ", shrinkSteps=" + f.shrinkSteps.ToString() + ")"
+}
+
+/// Returns `true` if `outcome` passed all iterations.
+pub fun IsPassed[T](outcome: PropOutcome[T]) -> Bool {
+	match outcome {
+		.Passed(_) => true
+		.Failed(_) => false
+	}
+}
+
+/// Returns `true` if `outcome` recorded a counterexample failure.
+pub fun IsFailed[T](outcome: PropOutcome[T]) -> Bool {
+	match outcome {
+		.Passed(_) => false
+		.Failed(_) => true
+	}
+}
+
+/// Formats a human-readable summary of a `PropOutcome[T]`.
+pub fun FormatOutcome[T](outcome: PropOutcome[T]) -> String {
+	match outcome {
+		.Passed(n) => "passed " + n.ToString() + " iterations"
+		.Failed(f) => FormatFailureHeader(f)
+	}
+}

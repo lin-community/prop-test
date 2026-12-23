@@ -1,0 +1,63 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.rand
+import std.testing
+
+@Bench
+fun BenchGenIntList1k(b: ^testing.Bench) {
+	let rng = box rand.Rng.FromSeed(42u64)
+	let elemGen = Gen.IntRange(-10000, 10000)
+	b.Iter(() => {
+		let xs = GenListOf(var *rng, 1000, 1000, elemGen)
+		b.Keep(xs.Len())
+	})
+}
+
+@Bench
+fun BenchShrinkInt100(b: ^testing.Bench) {
+	let idx = box 0
+	b.Iter(() => {
+		var total: I64 = 0
+		var k: I64 = 0
+		let cur = *idx
+		for k < 100 {
+			let v = (cur + k) * 7919 - 250000
+			let cands = ShrinkI64(v)
+			total += cands.Len()
+			k += 1
+		}
+		*idx = cur + 1
+		b.Keep(total)
+	})
+}
+
+@Bench
+fun BenchGenAsciiStrings(b: ^testing.Bench) {
+	let rng = box rand.Rng.FromSeed(1337u64)
+	b.Iter(() => {
+		var total: I64 = 0
+		var i: I64 = 0
+		for i < 64 {
+			let s = GenAsciiString(var *rng, 8, 64)
+			total += s.Len()
+			i += 1
+		}
+		b.Keep(total)
+	})
+}
+
+@Bench
+fun BenchCheckForAll200(b: ^testing.Bench) {
+	let seed = box 1u64
+	b.Iter(() => {
+		let curSeed = *seed
+		let cfg = PropConfig{ iterations: 200; maxShrinkSteps: 200; seed: curSeed }
+		let out = CheckForAll[I64](cfg, (var rng) => GenIntRange(var rng, -10000, 10000), ShrinkI64, (x) => x + 0 == x && x >= -10000 && x <= 10000)
+		*seed = curSeed + 1u64
+		let passed = match out {
+			.Passed(n) => n
+			.Failed(_) => -1
+		}
+		b.Keep(passed)
+	})
+}
