@@ -1,0 +1,71 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Property-based check runner with deterministic seeding and greedy shrinking.
+- `pub fun CheckForAll[T](cfg: PropConfig, genFn: Func(var rand.Rng)->T, shrinkFn: Func(T)->List[T], pred: Func(T)->Bool) -> PropOutcome[T]` — Runs a property test for `cfg.iterations` deterministically seeded samples.
+- `pub fun CheckForAllWithSplitMix[T](cfg: PropConfig, genFn: Func(var SplitMix64)->T, shrinkFn: Func(T)->List[T], pred: Func(T)->Bool) -> PropOutcome[T]` — Runs a property test driven directly by `SplitMix64` for callers who prefer SplitMix64 generators.
+- `pub const MAX_GEN_LEN: I64` — Hard upper bound for generated sequence lengths when callers pass huge bounds (P3).
+- `pub fun ClampGenLen(n: I64) -> I64` — Clamps a requested length into `[0, MAX_GEN_LEN]` to guard against accidental OOM bombs (P3).
+- `pub fun GenIntRange(var rng: rand.Rng, min: I64, max: I64) -> I64` — Generates an integer in `[min, max]` inclusive without signed overflow.
+- `pub fun GenBool(var rng: rand.Rng) -> Bool` — Generates a uniform boolean value.
+- `pub fun GenAsciiString(var rng: rand.Rng, minLen: I64, maxLen: I64) -> String` — Generates a printable ASCII string with length in `[minLen, maxLen]` inclusive.
+- `pub fun GenBytes(var rng: rand.Rng, minLen: I64, maxLen: I64) -> List[U8]` — Generates a byte list with length in `[minLen, maxLen]` inclusive.
+- `pub fun GenBytesInto(var rng: rand.Rng, dst: List[U8], minLen: I64, maxLen: I64)` — Fills an existing byte buffer (after clearing it) with `n` pseudo-random bytes for zero-alloc reuse (P5).
+- `pub fun GenListOf[T](var rng: rand.Rng, minLen: I64, maxLen: I64, elemFn: Func(var rand.Rng)->T) -> List[T]` — Generates a list of length in `[minLen, maxLen]` using element generator `elemFn`.
+- `pub fun GenOneOf[T](var rng: rand.Rng, items: Slice[T]) -> T` — Selects one element uniformly from `items`. Panics if `items` is empty.
+- `pub struct Gen { /* private fields */ }` — Namespace of composable generator constructors returning `(var rand.Rng) -> T`.
+- `pub fun Gen.IntRange(min: I64, max: I64) -> Func(var rand.Rng)->I64` — Returns a generator producing integers in `[min, max]` inclusive.
+- `pub fun Gen.Bool() -> Func(var rand.Rng)->Bool` — Returns a generator producing uniform booleans.
+- `pub fun Gen.AsciiString(minLen: I64, maxLen: I64) -> Func(var rand.Rng)->String` — Returns a generator producing printable ASCII strings with length in `[minLen, maxLen]`.
+- `pub fun Gen.Bytes(minLen: I64, maxLen: I64) -> Func(var rand.Rng)->List[U8]` — Returns a generator producing byte lists with length in `[minLen, maxLen]`.
+- `pub fun Gen.ListOf[T](minLen: I64, maxLen: I64, elemFn: Func(var rand.Rng)->T) -> Func(var rand.Rng)->List[T]` — Returns a generator producing lists of length in `[minLen, maxLen]` using `elemFn`.
+- `pub fun Gen.OneOf[T](items: List[T]) -> Func(var rand.Rng)->T` — Returns a generator selecting uniformly from `items`. Panics if `items` is empty.
+- `pub const MAX_MODEL_STEPS: I64` — Hard upper bound for command sequence length per model test iteration (P3).
+- `pub struct ModelConfig { pub iterations: I64 pub maxSteps: I64 pub maxShrinkSteps: I64 pub seed: U64 }` — Configuration for bounded state-machine model checking.
+- `pub struct ModelFailure[C] { pub seed: U64 pub iteration: I64 pub original: List[C] pub shrunk: List[C] pub shrinkSteps: I64 pub failingStep: I64 }` — Detailed failure report from `CheckModel`.
+- `pub enum ModelOutcome[C] { Passed(I64) Failed(ModelFailure[C]) }` — Outcome returned by `CheckModel`.
+- `pub fun ClampModelSteps(n: I64) -> I64` — Clamps `maxSteps` into `[0, MAX_MODEL_STEPS]`.
+- `pub fun CheckModel[C, M, S](cfg: ModelConfig, genCmd: Func(var rand.Rng)->C, initModel: Func()->M, initSut: Func()->S, stepFn: Func(var M,var S,C)->Bool) -> ModelOutcome[C]` — Executes bounded state-machine model checks across `cfg.iterations` command sequences.
+- `pub fun SplitMix64Next(var state: U64) -> U64` — Advances a 64-bit SplitMix64 state in place and returns the next uniform `U64`.
+- `pub struct SplitMix64 { /* private fields */ }` — Deterministic SplitMix64 PRNG suitable for reproducible property tests and seed derivation.
+- `pub fun SplitMix64.FromSeed(seed: U64) -> SplitMix64` — Creates a `SplitMix64` generator initialized from `seed`.
+- `pub fun SplitMix64.State(self) -> U64` — Returns the internal state value (for exact snapshot/replay diagnostics).
+- `pub fun SplitMix64.NextU64(var self) -> U64` — Returns the next uniform 64-bit unsigned integer.
+- `pub fun SplitMix64.NextI64(var self) -> I64` — Returns the next uniform 64-bit signed integer.
+- `pub fun SplitMix64.NextRangeInclusive(var self, min: I64, max: I64) -> I64` — Returns an unbiased integer in `[min, max]` inclusive using Lemire's rejection method.
+- `pub fun SplitMix64.NextRange(var self, min: I64, max: I64) -> I64` — Returns a uniform integer in `[min, max)` half-open. Returns `min` if `max <= min`.
+- `pub fun SplitMix64.NextBool(var self) -> Bool` — Returns a uniform boolean.
+- `pub fun SplitMix64.NextF64(var self) -> F64` — Returns a uniform floating-point number in `[0.0, 1.0)`.
+- `pub fun SplitMix64.ForkSeed(var self) -> U64` — Derives an independent child seed deterministically from the current state.
+- `pub fun ShrinkI64(v: I64) -> List[I64]` — Generates shrink candidates for `I64` moving monotonically toward `0`.
+- `pub fun ShrinkU64(v: U64) -> List[U64]` — Generates shrink candidates for `U64` moving toward `0u64`.
+- `pub fun ShrinkBool(v: Bool) -> List[Bool]` — Generates shrink candidates for `Bool` (`true` shrinks to `false`).
+- `pub fun ShrinkString(s: String) -> List[String]` — Generates valid UTF-8 shrink candidates for `s`.
+- `pub fun ShrinkBytes(data: List[U8]) -> List[List[U8]]` — Generates shrink candidates for `List[U8]` by emitting `[]`, removing binary chunks, and zeroing bytes for short slices.
+- `pub fun ShrinkList[T](xs: List[T], shrinkElem: Func(T)->List[T]) -> List[List[T]]` — Generates shrink candidates for `List[T]` by emitting `[]`, removing binary chunks, and shrinking individual elements when `len <= 32`.
+- `pub const VERSION: String` — Package version matching `lin.toml`.
+- `pub struct PropConfig { pub iterations: I64 pub maxShrinkSteps: I64 pub seed: U64 }` — Configuration controlling property test iterations, shrinking budget, and deterministic seed.
+- `pub fun PropConfig.Default() -> PropConfig` — Returns the default configuration (`iterations: 200`, `maxShrinkSteps: 200`, `seed: 42`).
+- `pub fun PropConfig.WithSeed(self, seed: U64) -> PropConfig` — Returns a copy of `self` with the given deterministic seed.
+- `pub fun PropConfig.WithIterations(self, iterations: I64) -> PropConfig` — Returns a copy of `self` with the given iteration count.
+- `pub fun PropConfig.WithMaxShrinkSteps(self, maxShrinkSteps: I64) -> PropConfig` — Returns a copy of `self` with the given shrink step cap.
+- `pub struct PropFailure[T] { pub seed: U64 pub iteration: I64 pub original: T pub shrunk: T pub shrinkSteps: I64 }` — Detailed report produced when a property check discovers a failing input.
+- `pub enum PropOutcome[T] { Passed(I64) Failed(PropFailure[T]) }` — Outcome returned by `CheckForAll`.
+- `pub fun FormatFailureHeader[T](f: PropFailure[T]) -> String` — Formats a `PropFailure[T]` summary header (seed, iteration, and shrink steps) for reproducible logs.
+- `pub fun IsPassed[T](outcome: PropOutcome[T]) -> Bool` — Returns `true` if `outcome` passed all iterations.
+- `pub fun IsFailed[T](outcome: PropOutcome[T]) -> Bool` — Returns `true` if `outcome` recorded a counterexample failure.
+- `pub fun FormatOutcome[T](outcome: PropOutcome[T]) -> String` — Formats a human-readable summary of a `PropOutcome[T]`.
+
